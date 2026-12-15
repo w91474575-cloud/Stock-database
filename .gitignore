@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+cik-list/
+readable/
+*.log
+create_ciks.py
+create_completed_cik.py
+deduplicate_financial_files.py
+financials_list.txt
+rename_folders_to_cik.py
+tester.py
