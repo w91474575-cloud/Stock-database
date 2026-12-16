@@ -14,7 +14,7 @@ from edgar import Company, set_identity
 
 # 1. Configuration
 USER_IDENTITY = "nhtfc3478@gmail.com"  # Replace with your name and email
-MAX_WORKERS = 4
+MAX_WORKERS = 7
 GLOBAL_MAX_REQ_PER_SEC = 9  # Shared across all 4 workers (safe buffer under SEC's 10/sec limit)
 
 CIKS_FILE = "Stocks/ciks.txt"
