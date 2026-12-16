@@ -1,24 +1,29 @@
 import glob
 import os
+from pathlib import Path
+
 import pandas as pd
 
-def export_combined_csv(input_dir="Stocks/files/AAPL", output_dir="Stocks/readable"):
+STOCKS_DIR = Path(__file__).resolve().parent
+
+
+def export_combined_csv(
+    input_dir=STOCKS_DIR / "files" / "320193",
+    output_dir=STOCKS_DIR / "readable",
+):
     os.makedirs(output_dir, exist_ok=True)
-    parquet_files = sorted(glob.glob(os.path.join(input_dir, "*.parquet")))
+    parquet_files = sorted(glob.glob(os.path.join(str(input_dir), "*.parquet")))
     if not parquet_files:
         raise FileNotFoundError(f"No parquet files found in {input_dir}")
 
     # Load and combine all quarterly and annual parquet files
     df = pd.concat([pd.read_parquet(f) for f in parquet_files], ignore_index=True)
-    if "cik" in df.columns and df["cik"].notna().any():
-        ciks = df["cik"].dropna().astype(str).str.strip().unique()
-        if len(ciks) != 1 or not ciks[0].isdigit():
-            raise ValueError(f"Expected one numeric CIK in {input_dir}, found: {ciks}")
-        identifier = str(int(ciks[0])).zfill(10)
-    elif "ticker" in df.columns and df["ticker"].notna().any():
-        identifier = str(df["ticker"].dropna().iloc[0])
-    else:
-        raise ValueError(f"No CIK or ticker metadata found in parquet files in {input_dir}")
+    if "cik" not in df.columns or not df["cik"].notna().any():
+        raise ValueError(f"No CIK metadata found in parquet files in {input_dir}")
+    ciks = df["cik"].dropna().astype(str).str.strip().unique()
+    if len(ciks) != 1 or not ciks[0].isdigit():
+        raise ValueError(f"Expected one numeric CIK in {input_dir}, found: {ciks}")
+    identifier = str(int(ciks[0])).zfill(10)
 
     # Filter to primary consolidated lines (exclude dimensional segment breakdowns)
     if "is_breakdown" in df.columns:
@@ -113,8 +118,9 @@ def export_combined_csv(input_dir="Stocks/files/AAPL", output_dir="Stocks/readab
     all_date_cols = sorted([c for c in final_df.columns if c not in meta_cols], reverse=True)
     final_df = final_df[meta_cols + all_date_cols]
 
-    csv_path = os.path.join(output_dir, f"{identifier}_combined.csv")
+    csv_path = os.path.join(str(output_dir), f"{identifier}_combined.csv")
     final_df.to_csv(csv_path, index=False)
     print(f"Created combined CSV ({len(final_df)} rows): {csv_path}")
 
-export_combined_csv("Stocks/files/320193")
+if __name__ == "__main__":
+    export_combined_csv(STOCKS_DIR / "files" / "320193")
