@@ -6,4 +6,3 @@ readable/
 financials_list.txt
 tester.py
 rename_parquet_files_to_cik
-create_ciks.py
