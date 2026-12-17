@@ -96,6 +96,7 @@ CORE_DATA_COLUMNS = {
     "period_end",
     "fiscal_period",
     "cik",
+    "form",
     "accession_number",
     "filing_date",
     "statement",
@@ -131,19 +132,43 @@ def _consolidated_rows(df):
 
 def _resolve_period_types(income_facts):
     period_facts = income_facts[
-        income_facts["fiscal_period"].isin(PERIOD_ORDER)
+        income_facts["fiscal_period"].isin({"FY", "Q1", "Q2", "Q3"})
     ].copy()
-    period_facts["_period_rank"] = period_facts["fiscal_period"].map(PERIOD_ORDER)
-    period_facts = period_facts.sort_values(
-        ["period_end", "_period_rank", "filing_date_sort"],
-        ascending=[True, True, False],
-        kind="stable",
+    filing_key = (
+        "accession_number"
+        if "accession_number" in period_facts.columns
+        else "filing_date_sort"
     )
-    return (
-        period_facts.drop_duplicates("period_end", keep="first")
+    filing_periods = period_facts.drop_duplicates(
+        [filing_key, "period_end"],
+        keep="first",
+    ).set_index([filing_key, "period_end"])["fiscal_period"].to_dict()
+    date_periods = (
+        period_facts.assign(
+            _is_annual=period_facts["fiscal_period"].eq("FY")
+        )
+        .sort_values(
+            ["period_end", "_is_annual", "filing_date_sort"],
+            ascending=[True, False, False],
+            kind="stable",
+        )
+        .drop_duplicates("period_end", keep="first")
         .set_index("period_end")["fiscal_period"]
         .to_dict()
     )
+    return filing_periods, date_periods
+
+
+def _map_period_types(rows, filing_key, filing_periods, date_periods):
+    filing_date_keys = pd.MultiIndex.from_frame(
+        rows[[filing_key, "period_end"]]
+    )
+    mapped = pd.Series(
+        filing_date_keys.map(filing_periods),
+        index=rows.index,
+        dtype="string",
+    )
+    return mapped.fillna(rows["period_end"].map(date_periods))
 
 
 def _resolve_filing_collisions(facts, duplicate_key):
@@ -242,7 +267,12 @@ def _prepare_core_facts(df):
         df["filing_date"], errors="coerce"
     ) if "filing_date" in df.columns else pd.NaT
 
-    period_types = _resolve_period_types(
+    filing_key = (
+        "accession_number"
+        if "accession_number" in df.columns
+        else "filing_date_sort"
+    )
+    filing_periods, date_periods = _resolve_period_types(
         df[df["statement"] == "income_statement"]
     )
 
@@ -254,6 +284,12 @@ def _prepare_core_facts(df):
             & df["period_end"].notna()
             & df["value"].notna()
         ].copy()
+        if "form" in selected.columns:
+            is_quarterly_annual_comparison = (
+                selected["form"].astype("string").str.upper().eq("10-Q")
+                & selected["fiscal_period"].eq("FY")
+            )
+            selected = selected.loc[~is_quarterly_annual_comparison].copy()
         if selected.empty:
             continue
 
@@ -277,14 +313,20 @@ def _prepare_core_facts(df):
         selected["period_type"] = selected["fiscal_period"]
         if statement == "balance_sheet":
             is_generic_quarter = selected["period_type"].eq("Q")
-            selected.loc[is_generic_quarter, "period_type"] = selected.loc[
-                is_generic_quarter, "period_end"
-            ].map(period_types)
+            selected.loc[is_generic_quarter, "period_type"] = _map_period_types(
+                selected.loc[is_generic_quarter],
+                filing_key,
+                filing_periods,
+                date_periods,
+            )
         elif statement in ("income_statement", "cash_flow"):
             is_ytd = selected["fiscal_period"].eq("YTD")
-            selected.loc[is_ytd, "period_type"] = selected.loc[
-                is_ytd, "period_end"
-            ].map(period_types)
+            selected.loc[is_ytd, "period_type"] = _map_period_types(
+                selected.loc[is_ytd],
+                filing_key,
+                filing_periods,
+                date_periods,
+            )
 
         selected["period_type"] = (
             selected["period_type"]

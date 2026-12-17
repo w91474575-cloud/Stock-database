@@ -37,7 +37,9 @@ filing, period, concept, and value fields; available metadata can vary by filing
 `reader.py` exports a compact core-financials CSV with one row per reporting
 period. It keeps annual, quarterly, and year-to-date income and cash-flow
 values distinguishable; balance-sheet values are aligned to the corresponding
-period end. Values remain in the reported units, and dimensional/segment rows
+period end within the same filing, so quarter-end balance sheets are not
+mistaken for annual periods. FY-tagged comparison facts from 10-Q filings are
+excluded. Values remain in the reported units, and dimensional/segment rows
 are excluded. The export also derives gross profit when missing, working
 capital, current ratio, free cash flow, and common profit/cash-flow margins.
 
