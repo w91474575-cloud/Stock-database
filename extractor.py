@@ -34,7 +34,7 @@ KNOWN_META_COLS = {
     "concept", "label", "standard_concept", "level", "abstract",
     "dimension", "is_breakdown", "dimension_axis", "dimension_member",
     "dimension_member_label", "dimension_label", "balance", "weight",
-    "preferred_sign", "parent_concept", "parent_abstract_concept"
+    "preferred_sign", "parent_concept", "parent_abstract_concept", "unit"
 }
 
 # Worker-level shared synchronization primitives (populated via init_worker)
@@ -353,7 +353,7 @@ def process_filing(filing, cik, output_filename):
             stmt = getter()
             if stmt is None:
                 continue
-            df = stmt.to_dataframe()
+            df = stmt.to_dataframe(include_unit=True)
         except httpx.HTTPError:
             raise  # Propagate network/rate-limit errors so the filing is retried
         except Exception as err:

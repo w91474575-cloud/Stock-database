@@ -39,9 +39,35 @@ period. It keeps annual, quarterly, and year-to-date income and cash-flow
 values distinguishable; balance-sheet values are aligned to the corresponding
 period end within the same filing, so quarter-end balance sheets are not
 mistaken for annual periods. FY-tagged comparison facts from 10-Q filings are
-excluded. Values remain in the reported units, and dimensional/segment rows
-are excluded. The export also derives gross profit when missing, working
+excluded. Raw Parquet values remain in reported units, and dimensional/segment
+rows are excluded. The export also derives gross profit when missing, working
 capital, current ratio, free cash flow, and common profit/cash-flow margins.
+
+New extractions retain each statement row's XBRL unit. The reader converts USD
+values unchanged and converts CAD monetary values to USD using the Federal
+Reserve's daily `DEXCAUS` series from FRED, which reports Canadian dollars per
+U.S. dollar. It divides CAD amounts by the average daily rate for
+income-statement and cash-flow periods, and by the latest available rate on or
+before the period end for balance-sheet amounts. The reader uses fiscal-period
+boundaries when available and standard quarter/year durations as a fallback.
+Shares and ratios are not converted. Derived financials are calculated after
+conversion. The output includes a `currency` column; it is `UNKNOWN` when the
+source Parquet files have no usable currency metadata. The
+`fx_rate_flow_cad_per_usd`, `fx_rate_ytd_cad_per_usd`, and
+`fx_rate_balance_sheet_cad_per_usd` columns expose the CAD-per-USD rate applied
+to each kind of value; they are blank where no CAD conversion was needed.
+Older Parquet files do not gain units automatically; specify their known
+reporting currency when exporting one company, for example:
+
+```bash
+python Stocks/reader.py --cik 16875 --currency CAD
+```
+
+`--currency` accepts `USD` or `CAD` and applies only to monetary facts with
+missing unit metadata. It cannot be combined with `--all`, because legacy
+companies may use different currencies. Currency codes other than USD and CAD
+are kept in reported units, identified in the `currency` column, and warned
+about rather than being silently treated as USD.
 
 Generate the default company's CSV, or choose another CIK:
 
@@ -80,7 +106,7 @@ duplicates across quarters, sorts the results numerically, and writes
 Install the required Python packages in your environment:
 
 ```bash
-python -m pip install edgartools pandas pyarrow httpx
+python -m pip install edgartools pandas pyarrow httpx truststore
 ```
 
 Set `USER_IDENTITY` in `extractor.py` to an identifying name and email address,
