@@ -46,6 +46,8 @@ Generate the default company's CSV, or choose another CIK:
 ```bash
 python Stocks/reader.py
 python Stocks/reader.py --cik 1750
+python Stocks/reader.py --all
+python Stocks/reader.py --all --workers 8
 ```
 
 The resulting file is written to `Stocks/readable/<10-digit CIK>_core_financials.csv`.
@@ -53,6 +55,10 @@ Use `--output-dir <path>` to choose another output directory. Year-to-date
 metrics use `_ytd` suffixes and are cumulative through that quarter; subtract
 the preceding quarter's YTD value to get a standalone quarter cash-flow amount.
 Margin/current-ratio values are ratios (for example, `0.25` means 25%).
+`--all` reads CIKs from `completed_cik.txt`, exports those with a matching
+folder and Parquet files under `files/`, and reports skipped entries.
+`--workers` controls concurrent company exports in all-stocks mode; it defaults
+to 8 and can be lowered if disk or memory use is too high.
 
 ## Generate the CIK list
 

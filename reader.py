@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 STOCKS_DIR = Path(__file__).resolve().parent
 FILES_DIR = STOCKS_DIR / "files"
@@ -85,6 +87,25 @@ ADDITIVE_METRICS = {
     "financing_cash_flow",
     "depreciation_and_amortization",
 }
+CORE_DATA_COLUMNS = {
+    "concept",
+    "parent_concept",
+    "label",
+    "standard_concept",
+    "value",
+    "period_end",
+    "fiscal_period",
+    "cik",
+    "accession_number",
+    "filing_date",
+    "statement",
+    "dimension",
+    "is_breakdown",
+    "dimension_axis",
+    "dimension_member",
+    "dimension_member_label",
+    "dimension_label",
+}
 
 
 def _false_or_missing(series):
@@ -126,64 +147,79 @@ def _resolve_period_types(income_facts):
 
 
 def _resolve_filing_collisions(facts, duplicate_key):
-    resolved = []
-    for key, group in facts.groupby(duplicate_key, dropna=False, sort=False):
-        if len(group) == 1:
-            resolved.append(group.iloc[0])
-            continue
+    facts = facts.drop_duplicates(
+        duplicate_key + ["concept", "value"],
+        keep="first",
+    )
+    duplicate_mask = facts.duplicated(duplicate_key, keep=False)
+    if not duplicate_mask.any():
+        return facts.reset_index(drop=True)
 
-        group = group.drop_duplicates(["concept", "value"])
-        if len(group) == 1:
-            resolved.append(group.iloc[0])
-            continue
+    resolved = [facts.loc[~duplicate_mask]]
+    collision_rows = facts.loc[duplicate_mask]
+    for key, group in collision_rows.groupby(
+        duplicate_key,
+        dropna=False,
+        sort=False,
+    ):
+        resolved.append(_resolve_collision_group(key, group))
+    return pd.concat(resolved, ignore_index=True)
 
-        if "concept" in group.columns:
-            same_concept_conflicts = (
-                group.groupby("concept", dropna=False)["value"].nunique().gt(1)
-            )
-            if same_concept_conflicts.any():
-                raise ValueError(
-                    "Conflicting values were found for the same concept in one "
-                    f"filing: {key}"
-                )
 
-        if "concept" in group.columns and "parent_concept" in group.columns:
-            concepts = group["concept"].astype("string")
-            parents = set(group["parent_concept"].dropna().astype(str))
-            aggregate = group.loc[concepts.isin(parents)]
-            if len(aggregate) == 1:
-                resolved.append(aggregate.iloc[0])
-                continue
-            if len(aggregate) > 1:
-                raise ValueError(
-                    "Multiple aggregate concepts found for the same core metric "
-                    f"in one filing: {key}"
-                )
+def _resolve_collision_group(key, group):
+    if len(group) == 1:
+        return group
 
-        metric = key[-1]
-        if metric.endswith("_ytd"):
-            metric = metric[:-4]
-        if metric in ADDITIVE_METRICS:
-            row = group.iloc[0].copy()
-            row["value"] = group["value"].sum()
-            resolved.append(row)
-            continue
-
-        if group["value"].nunique() == 1:
-            resolved.append(group.iloc[0])
-            continue
-
-        detail_columns = [
-            column
-            for column in ("concept", "label", "value")
-            if column in group.columns
-        ]
+    concepts = group["concept"].tolist()
+    if len(set(concepts)) != len(concepts):
         raise ValueError(
-            "Cannot safely resolve conflicting facts for "
-            f"{key}: {group[detail_columns].to_dict(orient='records')}"
+            "Conflicting values were found for the same concept in one "
+            f"filing: {key}"
         )
 
-    return pd.DataFrame(resolved).reset_index(drop=True)
+    parent_concepts = group["parent_concept"].tolist()
+    parents = {parent for parent in parent_concepts if pd.notna(parent)}
+    aggregate_positions = [
+        position
+        for position, concept in enumerate(concepts)
+        if pd.notna(concept) and concept in parents
+    ]
+    if len(aggregate_positions) == 1:
+        return group.iloc[[aggregate_positions[0]]]
+    if len(aggregate_positions) > 1:
+        raise ValueError(
+            "Multiple aggregate concepts found for the same core metric "
+            f"in one filing: {key}"
+        )
+
+    metric = key[-1]
+    if metric.endswith("_ytd"):
+        metric = metric[:-4]
+    if metric in ADDITIVE_METRICS:
+        row = group.iloc[[0]].copy()
+        row.loc[:, "value"] = sum(group["value"].tolist())
+        return row
+
+    if len(set(group["value"].tolist())) == 1:
+        return group.iloc[[0]]
+
+    detail_columns = [
+        column
+        for column in ("concept", "label", "value")
+        if column in group.columns
+    ]
+    raise ValueError(
+        "Cannot safely resolve conflicting facts for "
+        f"{key}: {group[detail_columns].to_dict(orient='records')}"
+    )
+
+
+def _read_core_parquet(path):
+    available_columns = pq.read_schema(path).names
+    columns = [
+        column for column in available_columns if column in CORE_DATA_COLUMNS
+    ]
+    return pd.read_parquet(path, columns=columns)
 
 
 def _prepare_core_facts(df):
@@ -274,6 +310,25 @@ def _prepare_core_facts(df):
         "period_type",
         "metric",
     ]
+    retained_columns = [
+        column
+        for column in (
+            filing_key,
+            "period_end",
+            "period_type",
+            "metric",
+            "value",
+            "concept",
+            "parent_concept",
+            "label",
+            "filing_date",
+            "filing_date_sort",
+        )
+        if column in facts.columns
+    ]
+    facts = facts[retained_columns]
+    for column in facts.select_dtypes(include="string").columns:
+        facts[column] = facts[column].astype(object)
     facts = _resolve_filing_collisions(facts, duplicate_key)
 
     facts = facts.sort_values(
@@ -345,7 +400,7 @@ def export_combined_csv(
         raise FileNotFoundError(f"No parquet files found in {input_dir}")
 
     df = pd.concat(
-        [pd.read_parquet(path) for path in parquet_files],
+        [_read_core_parquet(path) for path in parquet_files],
         ignore_index=True,
     )
     if "cik" not in df.columns or not df["cik"].notna().any():
@@ -438,13 +493,16 @@ def export_completed_ciks(
     files_dir=FILES_DIR,
     checkpoint_file=CHECKPOINT_FILE,
     output_dir=STOCKS_DIR / "readable",
+    max_workers=8,
 ):
     files_dir = Path(files_dir)
+    if max_workers < 1:
+        raise ValueError("max_workers must be at least 1")
     ciks = load_completed_ciks(checkpoint_file)
     if not ciks:
         raise ValueError(f"No CIKs found in completed checkpoint: {checkpoint_file}")
 
-    exported = 0
+    available = []
     skipped = 0
     for cik in ciks:
         input_dir = files_dir / cik
@@ -456,13 +514,40 @@ def export_completed_ciks(
             print(f"Skipping CIK {cik}: no Parquet files in {input_dir}")
             skipped += 1
             continue
-        export_combined_csv(input_dir, output_dir)
-        exported += 1
+        available.append((cik, input_dir))
+
+    failures = []
+    exported = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(export_combined_csv, input_dir, output_dir): cik
+            for cik, input_dir in available
+        }
+        for future in as_completed(futures):
+            cik = futures[future]
+            try:
+                future.result()
+            except Exception as error:
+                failures.append((cik, error))
+                print(f"Failed CIK {cik}: {error}")
+            else:
+                exported += 1
+            processed = exported + len(failures)
+            if processed % 100 == 0 or processed == len(available):
+                print(f"Progress: {processed}/{len(available)} CIKs processed")
 
     print(
         f"Finished completed CIK export: {exported} exported, "
-        f"{skipped} skipped, {len(ciks)} listed."
+        f"{len(failures)} failed, {skipped} skipped, {len(ciks)} listed."
     )
+    if failures:
+        examples = "; ".join(
+            f"{cik}: {error}" for cik, error in failures[:5]
+        )
+        raise RuntimeError(
+            f"{len(failures)} completed CIK export(s) failed. First failures: "
+            f"{examples}"
+        )
 
 
 if __name__ == "__main__":
@@ -479,6 +564,12 @@ if __name__ == "__main__":
         help="Export every CIK listed in completed_cik.txt that has Parquet files.",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="Concurrent company exports in --all mode (default: 8).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=STOCKS_DIR / "readable",
@@ -486,7 +577,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     if args.all:
-        export_completed_ciks(output_dir=args.output_dir)
+        if args.workers < 1:
+            parser.error("--workers must be at least 1")
+        export_completed_ciks(
+            output_dir=args.output_dir,
+            max_workers=args.workers,
+        )
     else:
         cik = args.cik or "320193"
         if not cik.isdigit() or int(cik) == 0:
