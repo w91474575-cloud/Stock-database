@@ -3,6 +3,8 @@ from pathlib import Path
 import pandas as pd
 
 STOCKS_DIR = Path(__file__).resolve().parent
+FILES_DIR = STOCKS_DIR / "files"
+CHECKPOINT_FILE = STOCKS_DIR / "completed_cik.txt"
 
 CORE_METRICS = {
     "income_statement": {
@@ -340,7 +342,7 @@ def export_combined_csv(
     output_dir = Path(output_dir)
     parquet_files = sorted(input_dir.glob("*.parquet"))
     if not parquet_files:
-        return
+        raise FileNotFoundError(f"No parquet files found in {input_dir}")
 
     df = pd.concat(
         [pd.read_parquet(path) for path in parquet_files],
@@ -412,13 +414,70 @@ def export_combined_csv(
     print(f"Created core financials CSV ({len(pivoted)} periods): {csv_path}")
 
 
+def load_completed_ciks(checkpoint_file=CHECKPOINT_FILE):
+    checkpoint_file = Path(checkpoint_file)
+    if not checkpoint_file.is_file():
+        raise FileNotFoundError(f"Completed CIK checkpoint not found: {checkpoint_file}")
+
+    ciks = []
+    with checkpoint_file.open(encoding="utf-8") as checkpoint:
+        for line_number, line in enumerate(checkpoint, start=1):
+            entry = line.strip()
+            if not entry:
+                continue
+            cik = entry.split(",", 1)[0].strip()
+            if not cik.isdigit() or int(cik) == 0:
+                raise ValueError(
+                    f"Invalid CIK on line {line_number} of {checkpoint_file}: {entry!r}"
+                )
+            ciks.append(str(int(cik)))
+    return list(dict.fromkeys(ciks))
+
+
+def export_completed_ciks(
+    files_dir=FILES_DIR,
+    checkpoint_file=CHECKPOINT_FILE,
+    output_dir=STOCKS_DIR / "readable",
+):
+    files_dir = Path(files_dir)
+    ciks = load_completed_ciks(checkpoint_file)
+    if not ciks:
+        raise ValueError(f"No CIKs found in completed checkpoint: {checkpoint_file}")
+
+    exported = 0
+    skipped = 0
+    for cik in ciks:
+        input_dir = files_dir / cik
+        if not input_dir.is_dir():
+            print(f"Skipping CIK {cik}: folder not found ({input_dir})")
+            skipped += 1
+            continue
+        if not any(input_dir.glob("*.parquet")):
+            print(f"Skipping CIK {cik}: no Parquet files in {input_dir}")
+            skipped += 1
+            continue
+        export_combined_csv(input_dir, output_dir)
+        exported += 1
+
+    print(
+        f"Finished completed CIK export: {exported} exported, "
+        f"{skipped} skipped, {len(ciks)} listed."
+    )
+
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Export core financial metrics for a company's Parquet files."
+        description="Export core financial metrics from company Parquet files."
     )
-    parser.add_argument("--cik", default="320193", help="Company CIK (default: 320193)")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cik", help="Company CIK (default: 320193)")
+    selection.add_argument(
+        "--all",
+        action="store_true",
+        help="Export every CIK listed in completed_cik.txt that has Parquet files.",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -426,7 +485,11 @@ if __name__ == "__main__":
         help="Directory for the generated CSV.",
     )
     args = parser.parse_args()
-    if not args.cik.isdigit():
-        parser.error("--cik must be numeric")
-    input_dir = STOCKS_DIR / "files" / str(int(args.cik))
-    export_combined_csv(input_dir, args.output_dir)
+    if args.all:
+        export_completed_ciks(output_dir=args.output_dir)
+    else:
+        cik = args.cik or "320193"
+        if not cik.isdigit() or int(cik) == 0:
+            parser.error("--cik must be a non-zero numeric CIK")
+        input_dir = FILES_DIR / str(int(cik))
+        export_combined_csv(input_dir, args.output_dir)
