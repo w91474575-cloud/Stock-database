@@ -34,8 +34,25 @@ Stocks/
 
 Financial values are stored in reported units. Parquet rows include statement,
 filing, period, concept, and value fields; available metadata can vary by filing.
-The optional CSV export in `reader.py` scales dollar values to millions for
-display (while leaving per-share values unscaled).
+`reader.py` exports a compact core-financials CSV with one row per reporting
+period. It keeps annual, quarterly, and year-to-date income and cash-flow
+values distinguishable; balance-sheet values are aligned to the corresponding
+period end. Values remain in the reported units, and dimensional/segment rows
+are excluded. The export also derives gross profit when missing, working
+capital, current ratio, free cash flow, and common profit/cash-flow margins.
+
+Generate the default company's CSV, or choose another CIK:
+
+```bash
+python Stocks/reader.py
+python Stocks/reader.py --cik 1750
+```
+
+The resulting file is written to `Stocks/readable/<10-digit CIK>_core_financials.csv`.
+Use `--output-dir <path>` to choose another output directory. Year-to-date
+metrics use `_ytd` suffixes and are cumulative through that quarter; subtract
+the preceding quarter's YTD value to get a standalone quarter cash-flow amount.
+Margin/current-ratio values are ratios (for example, `0.25` means 25%).
 
 ## Generate the CIK list
 

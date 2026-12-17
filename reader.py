@@ -1,126 +1,432 @@
-import glob
-import os
 from pathlib import Path
 
 import pandas as pd
 
 STOCKS_DIR = Path(__file__).resolve().parent
 
+CORE_METRICS = {
+    "income_statement": {
+        "Revenue": "revenue",
+        "CostOfGoodsAndServicesSold": "cost_of_goods_sold",
+        "GrossProfit": "gross_profit",
+        "SellingGeneralAndAdminExpenses": "selling_general_and_administrative",
+        "ResearchAndDevelopmentExpenses": "research_and_development",
+        "TotalOperatingExpenses": "operating_expenses",
+        "OperatingIncomeLoss": "operating_income",
+        "NonoperatingIncomeExpense": "non_operating_income_expense",
+        "PretaxIncomeLoss": "pretax_income",
+        "IncomeTaxes": "income_tax",
+        "NetIncome": "net_income",
+        "EarningsPerShareBasic": "eps_basic",
+        "EarningsPerShareDiluted": "eps_diluted",
+        "SharesAverage": "weighted_average_shares_basic",
+        "SharesFullyDilutedAverage": "weighted_average_shares_diluted",
+        "CommonDividendsPerShare": "dividends_per_share",
+    },
+    "balance_sheet": {
+        "CashAndCashEquivalents": "cash_and_cash_equivalents",
+        "CashAndMarketableSecurities": "cash_and_marketable_securities",
+        "TradeReceivables": "accounts_receivable",
+        "Inventories": "inventory",
+        "CurrentAssetsTotal": "current_assets",
+        "Assets": "total_assets",
+        "TradePayables": "accounts_payable",
+        "CurrentLiabilitiesTotal": "current_liabilities",
+        "ShortTermDebt": "short_term_debt",
+        "CurrentPortionOfLongTermDebt": "current_portion_of_long_term_debt",
+        "LongTermDebt": "long_term_debt",
+        "Liabilities": "total_liabilities",
+        "AllEquityBalance": "total_equity",
+        "SharesYearEnd": "shares_outstanding",
+    },
+    "cash_flow": {
+        "NetCashFromOperatingActivities": "operating_cash_flow",
+        "CapitalExpenses": "capital_expenditures",
+        "NetCashFromInvestingActivities": "investing_cash_flow",
+        "NetCashFromFinancingActivities": "financing_cash_flow",
+        "DepreciationExpense": "depreciation_and_amortization",
+    },
+}
+
+PERIOD_ORDER = {"FY": 0, "Q1": 1, "Q2": 2, "Q3": 3, "Q": 4}
+METRIC_ORDER = list(
+    dict.fromkeys(
+        metric
+        for statement_metrics in CORE_METRICS.values()
+        for metric in statement_metrics.values()
+    )
+)
+ADDITIVE_METRICS = {
+    "revenue",
+    "cost_of_goods_sold",
+    "gross_profit",
+    "selling_general_and_administrative",
+    "research_and_development",
+    "operating_expenses",
+    "non_operating_income_expense",
+    "income_tax",
+    "cash_and_cash_equivalents",
+    "cash_and_marketable_securities",
+    "accounts_receivable",
+    "inventory",
+    "current_assets",
+    "accounts_payable",
+    "current_liabilities",
+    "short_term_debt",
+    "current_portion_of_long_term_debt",
+    "long_term_debt",
+    "total_liabilities",
+    "total_equity",
+    "operating_cash_flow",
+    "capital_expenditures",
+    "investing_cash_flow",
+    "financing_cash_flow",
+    "depreciation_and_amortization",
+}
+
+
+def _false_or_missing(series):
+    normalized = series.astype("string").str.strip().str.casefold()
+    return series.isna() | normalized.isin(["false", "0", ""])
+
+
+def _consolidated_rows(df):
+    mask = pd.Series(True, index=df.index)
+    for column in ("dimension", "is_breakdown"):
+        if column in df.columns:
+            mask &= _false_or_missing(df[column])
+    for column in (
+        "dimension_axis",
+        "dimension_member",
+        "dimension_member_label",
+        "dimension_label",
+    ):
+        if column in df.columns:
+            mask &= df[column].isna() | df[column].astype("string").str.strip().eq("")
+    return df.loc[mask].copy()
+
+
+def _resolve_period_types(income_facts):
+    period_facts = income_facts[
+        income_facts["fiscal_period"].isin(PERIOD_ORDER)
+    ].copy()
+    period_facts["_period_rank"] = period_facts["fiscal_period"].map(PERIOD_ORDER)
+    period_facts = period_facts.sort_values(
+        ["period_end", "_period_rank", "filing_date_sort"],
+        ascending=[True, True, False],
+        kind="stable",
+    )
+    return (
+        period_facts.drop_duplicates("period_end", keep="first")
+        .set_index("period_end")["fiscal_period"]
+        .to_dict()
+    )
+
+
+def _resolve_filing_collisions(facts, duplicate_key):
+    resolved = []
+    for key, group in facts.groupby(duplicate_key, dropna=False, sort=False):
+        if len(group) == 1:
+            resolved.append(group.iloc[0])
+            continue
+
+        group = group.drop_duplicates(["concept", "value"])
+        if len(group) == 1:
+            resolved.append(group.iloc[0])
+            continue
+
+        if "concept" in group.columns:
+            same_concept_conflicts = (
+                group.groupby("concept", dropna=False)["value"].nunique().gt(1)
+            )
+            if same_concept_conflicts.any():
+                raise ValueError(
+                    "Conflicting values were found for the same concept in one "
+                    f"filing: {key}"
+                )
+
+        if "concept" in group.columns and "parent_concept" in group.columns:
+            concepts = group["concept"].astype("string")
+            parents = set(group["parent_concept"].dropna().astype(str))
+            aggregate = group.loc[concepts.isin(parents)]
+            if len(aggregate) == 1:
+                resolved.append(aggregate.iloc[0])
+                continue
+            if len(aggregate) > 1:
+                raise ValueError(
+                    "Multiple aggregate concepts found for the same core metric "
+                    f"in one filing: {key}"
+                )
+
+        metric = key[-1]
+        if metric.endswith("_ytd"):
+            metric = metric[:-4]
+        if metric in ADDITIVE_METRICS:
+            row = group.iloc[0].copy()
+            row["value"] = group["value"].sum()
+            resolved.append(row)
+            continue
+
+        if group["value"].nunique() == 1:
+            resolved.append(group.iloc[0])
+            continue
+
+        detail_columns = [
+            column
+            for column in ("concept", "label", "value")
+            if column in group.columns
+        ]
+        raise ValueError(
+            "Cannot safely resolve conflicting facts for "
+            f"{key}: {group[detail_columns].to_dict(orient='records')}"
+        )
+
+    return pd.DataFrame(resolved).reset_index(drop=True)
+
+
+def _prepare_core_facts(df):
+    required = {"period_end", "statement", "standard_concept", "value"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Parquet data is missing required columns: {sorted(missing)}")
+
+    df = _consolidated_rows(df)
+    df["period_end"] = pd.to_datetime(df["period_end"], errors="coerce").dt.strftime(
+        "%Y-%m-%d"
+    )
+    df["fiscal_period"] = (
+        df["fiscal_period"].astype("string").str.strip().str.upper()
+        if "fiscal_period" in df.columns
+        else pd.Series(pd.NA, index=df.index, dtype="string")
+    )
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    df["filing_date_sort"] = pd.to_datetime(
+        df["filing_date"], errors="coerce"
+    ) if "filing_date" in df.columns else pd.NaT
+
+    period_types = _resolve_period_types(
+        df[df["statement"] == "income_statement"]
+    )
+
+    facts = []
+    for statement, concept_map in CORE_METRICS.items():
+        selected = df.loc[
+            (df["statement"] == statement)
+            & df["standard_concept"].isin(concept_map)
+            & df["period_end"].notna()
+            & df["value"].notna()
+        ].copy()
+        if selected.empty:
+            continue
+
+        selected["metric"] = selected["standard_concept"].map(concept_map)
+        if statement == "income_statement":
+            selected = selected[
+                selected["fiscal_period"].isin(set(PERIOD_ORDER) | {"YTD"})
+            ].copy()
+            is_ytd = selected["fiscal_period"].eq("YTD")
+            selected.loc[is_ytd, "metric"] += "_ytd"
+        elif statement == "cash_flow":
+            selected = selected[
+                selected["fiscal_period"].isin(set(PERIOD_ORDER) | {"YTD"})
+            ].copy()
+            is_ytd = selected["fiscal_period"].eq("YTD")
+            selected.loc[is_ytd, "metric"] += "_ytd"
+
+        if selected.empty:
+            continue
+
+        selected["period_type"] = selected["fiscal_period"]
+        if statement == "balance_sheet":
+            is_generic_quarter = selected["period_type"].eq("Q")
+            selected.loc[is_generic_quarter, "period_type"] = selected.loc[
+                is_generic_quarter, "period_end"
+            ].map(period_types)
+        elif statement in ("income_statement", "cash_flow"):
+            is_ytd = selected["fiscal_period"].eq("YTD")
+            selected.loc[is_ytd, "period_type"] = selected.loc[
+                is_ytd, "period_end"
+            ].map(period_types)
+
+        selected["period_type"] = (
+            selected["period_type"]
+            .fillna(selected["fiscal_period"])
+            .fillna("UNKNOWN")
+        )
+        facts.append(selected)
+
+    if not facts:
+        raise ValueError(
+            "No consolidated core financial metrics were found in the Parquet files."
+        )
+
+    facts = pd.concat(facts, ignore_index=True)
+    filing_key = (
+        "accession_number"
+        if "accession_number" in facts.columns
+        else "filing_date_sort"
+    )
+    duplicate_key = [
+        filing_key,
+        "period_end",
+        "period_type",
+        "metric",
+    ]
+    facts = _resolve_filing_collisions(facts, duplicate_key)
+
+    facts = facts.sort_values(
+        ["period_end", "period_type", "metric", "filing_date_sort"],
+        ascending=[True, True, True, False],
+        kind="stable",
+    )
+    return facts.drop_duplicates(
+        ["period_end", "period_type", "metric"], keep="first"
+    )
+
+
+def _add_derived_metrics(df):
+    for suffix in ("", "_ytd"):
+        revenue = f"revenue{suffix}"
+        cost_of_goods_sold = f"cost_of_goods_sold{suffix}"
+        gross_profit = f"gross_profit{suffix}"
+        if revenue in df.columns and cost_of_goods_sold in df.columns:
+            if gross_profit not in df.columns:
+                df[gross_profit] = float("nan")
+            df[gross_profit] = df[gross_profit].fillna(
+                df[revenue] - df[cost_of_goods_sold].abs()
+            )
+
+    if {"current_assets", "current_liabilities"} <= set(df.columns):
+        df["working_capital"] = df["current_assets"] - df["current_liabilities"]
+        denominator = df["current_liabilities"].where(
+            df["current_liabilities"].ne(0)
+        )
+        df["current_ratio"] = df["current_assets"] / denominator
+
+    if {"operating_cash_flow", "capital_expenditures"} <= set(df.columns):
+        df["free_cash_flow"] = df["operating_cash_flow"] - df[
+            "capital_expenditures"
+        ].abs()
+    if {"operating_cash_flow_ytd", "capital_expenditures_ytd"} <= set(df.columns):
+        df["free_cash_flow_ytd"] = df["operating_cash_flow_ytd"] - df[
+            "capital_expenditures_ytd"
+        ].abs()
+
+    for suffix in ("", "_ytd"):
+        revenue = f"revenue{suffix}"
+        for source, target in (
+            ("gross_profit", "gross_margin"),
+            ("operating_income", "operating_margin"),
+            ("net_income", "net_margin"),
+        ):
+            numerator = f"{source}{suffix}"
+            if numerator in df.columns and revenue in df.columns:
+                denominator = df[revenue].where(df[revenue].ne(0))
+                df[f"{target}{suffix}"] = df[numerator] / denominator
+
+        cash_flow = f"free_cash_flow{suffix}"
+        if cash_flow in df.columns and revenue in df.columns:
+            denominator = df[revenue].where(df[revenue].ne(0))
+            df[f"free_cash_flow_margin{suffix}"] = df[cash_flow] / denominator
+
+    return df
+
 
 def export_combined_csv(
     input_dir=STOCKS_DIR / "files" / "320193",
     output_dir=STOCKS_DIR / "readable",
 ):
-    os.makedirs(output_dir, exist_ok=True)
-    parquet_files = sorted(glob.glob(os.path.join(str(input_dir), "*.parquet")))
+    input_dir = Path(input_dir)
+    output_dir = Path(output_dir)
+    parquet_files = sorted(input_dir.glob("*.parquet"))
     if not parquet_files:
-        raise FileNotFoundError(f"No parquet files found in {input_dir}")
+        return
 
-    # Load and combine all quarterly and annual parquet files
-    df = pd.concat([pd.read_parquet(f) for f in parquet_files], ignore_index=True)
+    df = pd.concat(
+        [pd.read_parquet(path) for path in parquet_files],
+        ignore_index=True,
+    )
     if "cik" not in df.columns or not df["cik"].notna().any():
         raise ValueError(f"No CIK metadata found in parquet files in {input_dir}")
-    ciks = df["cik"].dropna().astype(str).str.strip().unique()
+    ciks = df["cik"].dropna().astype("string").str.strip().unique()
     if len(ciks) != 1 or not ciks[0].isdigit():
         raise ValueError(f"Expected one numeric CIK in {input_dir}, found: {ciks}")
     identifier = str(int(ciks[0])).zfill(10)
 
-    # Filter to primary consolidated lines (exclude dimensional segment breakdowns)
-    if "is_breakdown" in df.columns:
-        df = df[df["is_breakdown"].isin(["False", "false", "<NA>"]) | df["is_breakdown"].isna()].copy()
+    facts = _prepare_core_facts(df)
+    period_keys = ["period_end", "period_type"]
+    facts["cik"] = identifier
+    pivoted = facts.pivot(
+        index=["cik"] + period_keys,
+        columns="metric",
+        values="value",
+    ).reset_index()
+    pivoted.columns.name = None
 
-    # Sort newest filing first so restated comparative periods and latest labels win
-    df["period_end"] = df["period_end"].astype(str)
-    if "filing_date" in df.columns:
-        df["filing_date"] = df["filing_date"].astype(str)
-        df = df.sort_values("filing_date", ascending=False)
+    latest_filing = (
+        facts.sort_values("filing_date_sort", ascending=False, kind="stable")
+        .drop_duplicates(["cik"] + period_keys, keep="first")
+    )
+    metadata = latest_filing[["cik"] + period_keys].copy()
+    if "filing_date" in latest_filing.columns:
+        metadata["latest_filing_date"] = latest_filing["filing_date"].astype(
+            "string"
+        )
+    pivoted = pivoted.merge(metadata, on=["cik"] + period_keys, how="left")
+    pivoted = _add_derived_metrics(pivoted)
 
-    # Exclude 6-month and 9-month YTD rows in 10-Qs so each date holds a single quarter or full year
-    if "period_start" in df.columns:
-        days = (
-            pd.to_datetime(df["period_end"], errors="coerce")
-            - pd.to_datetime(df["period_start"], errors="coerce")
-        ).dt.days
-        is_ytd = (df["statement"] != "balance_sheet") & days.between(140, 330)
-        df = df[~is_ytd].copy()
+    derived_columns = [
+        "working_capital",
+        "current_ratio",
+        "free_cash_flow",
+        "free_cash_flow_ytd",
+        "gross_margin",
+        "gross_margin_ytd",
+        "operating_margin",
+        "operating_margin_ytd",
+        "net_margin",
+        "net_margin_ytd",
+        "free_cash_flow_margin",
+        "free_cash_flow_margin_ytd",
+    ]
+    metric_columns = [
+        column
+        for metric in METRIC_ORDER
+        for column in (metric, f"{metric}_ytd")
+        if column in pivoted.columns
+    ]
+    columns = (
+        ["cik"]
+        + period_keys
+        + (["latest_filing_date"] if "latest_filing_date" in pivoted.columns else [])
+        + metric_columns
+        + [column for column in derived_columns if column in pivoted.columns]
+    )
+    pivoted = pivoted[columns].sort_values(
+        ["period_end", "period_type"], ascending=[False, True], kind="stable"
+    )
 
-    df["clean_label"] = df["label"].astype(str).str.strip()
-    df["row_order"] = range(len(df))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = output_dir / f"{identifier}_core_financials.csv"
+    pivoted.to_csv(csv_path, index=False)
+    print(f"Created core financials CSV ({len(pivoted)} periods): {csv_path}")
 
-    statement_titles = {
-        "income_statement": "Income Statement",
-        "balance_sheet": "Balance Sheet",
-        "cash_flow": "Cash Flow Statement",
-    }
-
-    combined_frames = []
-    has_std = "standard_concept" in df.columns
-    filing_col = "accession_number" if "accession_number" in df.columns else ("filing_date" if "filing_date" in df.columns else None)
-
-    for stmt_key, stmt_title in statement_titles.items():
-        sub = df[df["statement"] == stmt_key].copy()
-        if sub.empty:
-            continue
-
-        # Identify standard_concepts that map to multiple simultaneous lines in the same filing
-        # (e.g., Beginning vs. Ending Cash, or Maturities vs. Sales of Marketable Securities)
-        colliding_stds = set()
-        if has_std and filing_col:
-            valid_std = sub.dropna(subset=["standard_concept"])
-            dup_counts = valid_std.groupby([filing_col, "period_end", "standard_concept"]).size()
-            colliding_stds = set(dup_counts[dup_counts > 1].index.get_level_values("standard_concept"))
-
-        # Coalesce by standard_concept across 20 years of tag/wording changes unless it collides in a single filing
-        def make_merge_key(r):
-            std = r["standard_concept"] if has_std else None
-            if pd.notna(std) and std not in colliding_stds:
-                return f"STD::{std}"
-            return f"RAW::{r['concept']}::{r['clean_label'].lower()}"
-
-        sub["merge_key"] = sub.apply(make_merge_key, axis=1)
-
-        # Keep the newest filing's display label, GAAP row order, and standard_concept per merged row
-        meta_agg = {"clean_label": "first", "row_order": "min", "concept": "first"}
-        if has_std:
-            meta_agg["standard_concept"] = "first"
-        meta_map = sub.groupby("merge_key", as_index=False).agg(meta_agg)
-
-        # Pivot with period_end dates as column headers (newest filing wins on overlapping comparative dates)
-        pivoted = sub.pivot_table(
-            index="merge_key",
-            columns="period_end",
-            values="value",
-            aggfunc="first"
-        ).reset_index()
-
-        pivoted = pivoted.merge(meta_map, on="merge_key").sort_values("row_order")
-        ignore_cols = {"merge_key", "clean_label", "row_order", "concept", "standard_concept"}
-        date_cols = sorted([c for c in pivoted.columns if c not in ignore_cols], reverse=True)
-
-        pivoted["Statement"] = stmt_title
-        pivoted["Line Item"] = pivoted["clean_label"]
-
-        meta_cols = ["Statement", "Line Item", "standard_concept"] if has_std else ["Statement", "Line Item"]
-        display_df = pivoted[meta_cols].copy()
-
-        # Scale dollar values to Millions (keep per-share items unscaled)
-        for col in date_cols:
-            display_df[col] = pivoted.apply(
-                lambda r: r[col] if "PerShare" in str(r["concept"]) else round(r[col] / 1e6, 2) if pd.notna(r[col]) else None,
-                axis=1
-            )
-
-        combined_frames.append(display_df)
-
-    # Combine all three statements and align all date columns newest -> oldest
-    final_df = pd.concat(combined_frames, ignore_index=True)
-    meta_cols = ["Statement", "Line Item", "standard_concept"] if has_std else ["Statement", "Line Item"]
-    all_date_cols = sorted([c for c in final_df.columns if c not in meta_cols], reverse=True)
-    final_df = final_df[meta_cols + all_date_cols]
-
-    csv_path = os.path.join(str(output_dir), f"{identifier}_combined.csv")
-    final_df.to_csv(csv_path, index=False)
-    print(f"Created combined CSV ({len(final_df)} rows): {csv_path}")
 
 if __name__ == "__main__":
-    export_combined_csv(STOCKS_DIR / "files" / "320193")
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Export core financial metrics for a company's Parquet files."
+    )
+    parser.add_argument("--cik", default="320193", help="Company CIK (default: 320193)")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=STOCKS_DIR / "readable",
+        help="Directory for the generated CSV.",
+    )
+    args = parser.parse_args()
+    if not args.cik.isdigit():
+        parser.error("--cik must be numeric")
+    input_dir = STOCKS_DIR / "files" / str(int(args.cik))
+    export_combined_csv(input_dir, args.output_dir)
