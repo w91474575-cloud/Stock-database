@@ -1,9 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
+from io import StringIO
 from pathlib import Path
 import re
+import ssl
+import threading
+from urllib.error import URLError
+from urllib.request import urlopen
 
 import pandas as pd
 import pyarrow.parquet as pq
+import truststore
 
 STOCKS_DIR = Path(__file__).resolve().parent
 FILES_DIR = STOCKS_DIR / "files"
@@ -119,6 +126,14 @@ CURRENCY_METRICS = {
         "shares_outstanding",
     }
 }
+FX_SERIES_URL = (
+    "https://fred.stlouisfed.org/graph/fredgraph.csv"
+    "?id=DEXCAUS&cosd=2009-01-01&coed={end_date}"
+)
+_FX_RATES = None
+_FX_RATES_LOCK = threading.Lock()
+
+
 def _false_or_missing(series):
     normalized = series.astype("string").str.strip().str.casefold()
     return series.isna() | normalized.isin(["false", "0", ""])
@@ -208,9 +223,70 @@ def _currency_code(unit):
     return match.group(1).upper() if match else None
 
 
-def _assign_currency(facts, currency_override=None):
+def _load_cad_per_usd_rates():
+    global _FX_RATES
+    if _FX_RATES is not None:
+        return _FX_RATES
+
+    with _FX_RATES_LOCK:
+        if _FX_RATES is not None:
+            return _FX_RATES
+        url = FX_SERIES_URL.format(end_date=date.today().isoformat())
+        try:
+            context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            with urlopen(url, timeout=30, context=context) as response:
+                csv_data = response.read().decode("utf-8")
+        except (URLError, TimeoutError, UnicodeDecodeError) as error:
+            raise RuntimeError(
+                f"Unable to retrieve CAD/USD exchange rates from the Federal "
+                f"Reserve series on FRED: {error}"
+            ) from error
+
+        observations = pd.read_csv(StringIO(csv_data), na_values=".")
+        if not {"observation_date", "DEXCAUS"} <= set(observations.columns):
+            raise ValueError("FRED response is missing DEXCAUS exchange-rate data")
+        rates = pd.Series(
+            pd.to_numeric(observations["DEXCAUS"], errors="coerce").to_numpy(),
+            index=pd.to_datetime(observations["observation_date"], errors="raise"),
+            dtype="float64",
+        ).dropna()
+        if rates.empty:
+            raise ValueError("FRED returned no CAD/USD observations")
+        _FX_RATES = rates.sort_index()
+    return _FX_RATES
+
+
+def _rate_window_start(row, period_table):
+    end = pd.Timestamp(row["period_end"])
+    period_type = row["period_type"]
+    is_ytd = row["metric"].endswith("_ytd")
+    prior = period_table.loc[period_table["period_end"] < end]
+
+    if is_ytd or period_type == "FY":
+        prior_fy = prior.loc[prior["period_type"].eq("FY"), "period_end"]
+        if not prior_fy.empty:
+            return prior_fy.max() + pd.Timedelta(days=1)
+        return end - pd.DateOffset(years=1) + pd.Timedelta(days=1)
+
+    previous_type = {"Q2": "Q1", "Q3": "Q2"}.get(period_type)
+    if period_type == "Q1":
+        prior_fy = prior.loc[prior["period_type"].eq("FY"), "period_end"]
+        if not prior_fy.empty:
+            return prior_fy.max() + pd.Timedelta(days=1)
+    elif previous_type:
+        previous_quarters = prior.loc[
+            prior["period_type"].eq(previous_type), "period_end"
+        ]
+        if not previous_quarters.empty:
+            return previous_quarters.max() + pd.Timedelta(days=1)
+
+    return end - pd.DateOffset(months=3) + pd.Timedelta(days=1)
+
+
+def _apply_usd_conversion(facts, currency_override=None):
     facts = facts.copy()
     facts["currency"] = pd.Series("N/A", index=facts.index, dtype="string")
+    facts["fx_rate"] = float("nan")
     monetary = facts["metric"].isin(CURRENCY_METRICS)
     currency_codes = facts["unit"].map(_currency_code) if "unit" in facts else pd.Series(
         None, index=facts.index, dtype="object"
@@ -235,6 +311,50 @@ def _assign_currency(facts, currency_override=None):
             "and were left in reported units; specify --currency for a legacy "
             "company with a known reporting currency."
         )
+
+    unsupported = monetary & ~facts["currency"].isin({"USD", "CAD", "UNKNOWN"})
+    if unsupported.any():
+        currencies = sorted(facts.loc[unsupported, "currency"].unique().tolist())
+        print(
+            "Warning: USD conversion is unavailable for reporting currencies "
+            f"{currencies}; those facts remain in reported units."
+        )
+
+    cad = monetary & facts["currency"].eq("CAD")
+    if cad.any():
+        period_table = facts[["period_end", "period_type"]].drop_duplicates().copy()
+        period_table["period_end"] = pd.to_datetime(
+            period_table["period_end"], errors="raise"
+        )
+        starts = facts.loc[cad].apply(
+            _rate_window_start, axis=1, period_table=period_table
+        )
+        ends = pd.to_datetime(facts.loc[cad, "period_end"])
+        rates = _load_cad_per_usd_rates()
+        converted = []
+        applied_rates = []
+        for index, (start, end) in zip(facts.index[cad], zip(starts, ends)):
+            if facts.at[index, "statement"] == "balance_sheet":
+                available = rates.loc[rates.index <= end]
+                if available.empty or (end - available.index[-1]).days > 7:
+                    raise ValueError(
+                        f"No recent CAD/USD rate is available for balance-sheet "
+                        f"date {end.date()}."
+                    )
+                rate = available.iloc[-1]
+            else:
+                period_rates = rates.loc[(rates.index >= start) & (rates.index <= end)]
+                if period_rates.empty:
+                    raise ValueError(
+                        f"No CAD/USD rates are available for flow period "
+                        f"{start.date()} through {end.date()}."
+                    )
+                rate = period_rates.mean()
+            converted.append(facts.at[index, "value"] / rate)
+            applied_rates.append(rate)
+        facts.loc[cad, "value"] = converted
+        facts.loc[cad, "currency"] = "USD"
+        facts.loc[cad, "fx_rate"] = applied_rates
 
     return facts
 
@@ -503,7 +623,7 @@ def export_combined_csv(
         raise ValueError(f"Expected one numeric CIK in {input_dir}, found: {ciks}")
     identifier = str(int(ciks[0])).zfill(10)
 
-    facts = _assign_currency(_prepare_core_facts(df), currency)
+    facts = _apply_usd_conversion(_prepare_core_facts(df), currency)
     period_keys = ["period_end", "period_type"]
     facts["cik"] = identifier
     pivoted = facts.pivot(
@@ -522,7 +642,34 @@ def export_combined_csv(
         ))
         .rename("currency")
     )
-    period_metadata = period_currency.reset_index()
+    rate_groups = {
+        "fx_rate_flow_cad_per_usd": (
+            monetary_facts["statement"].ne("balance_sheet")
+            & ~monetary_facts["metric"].str.endswith("_ytd")
+        ),
+        "fx_rate_ytd_cad_per_usd": (
+            monetary_facts["statement"].ne("balance_sheet")
+            & monetary_facts["metric"].str.endswith("_ytd")
+        ),
+        "fx_rate_balance_sheet_cad_per_usd": (
+            monetary_facts["statement"].eq("balance_sheet")
+        ),
+    }
+    rate_metadata = []
+    for column, mask in rate_groups.items():
+        rate_metadata.append(
+            monetary_facts.loc[mask]
+            .groupby(["period_end", "period_type"])["fx_rate"]
+            .agg(
+                lambda values: (
+                    values.dropna().iloc[0]
+                    if values.dropna().nunique() == 1
+                    else float("nan")
+                )
+            )
+            .rename(column)
+        )
+    period_metadata = pd.concat([period_currency, *rate_metadata], axis=1).reset_index()
     pivoted = pivoted.merge(
         period_metadata, on=["period_end", "period_type"], how="left"
     )
@@ -564,6 +711,15 @@ def export_combined_csv(
         + period_keys
         + (["latest_filing_date"] if "latest_filing_date" in pivoted.columns else [])
         + (["currency"] if "currency" in pivoted.columns else [])
+        + [
+            column
+            for column in (
+                "fx_rate_flow_cad_per_usd",
+                "fx_rate_ytd_cad_per_usd",
+                "fx_rate_balance_sheet_cad_per_usd",
+            )
+            if column in pivoted.columns
+        ]
         + metric_columns
         + [column for column in derived_columns if column in pivoted.columns]
     )

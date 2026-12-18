@@ -43,14 +43,19 @@ excluded. Raw Parquet values remain in reported units, and dimensional/segment
 rows are excluded. The export also derives gross profit when missing, working
 capital, current ratio, free cash flow, and common profit/cash-flow margins.
 
-New extractions retain each statement row's XBRL unit. The reader keeps
-financial values in their reported units without converting them to USD. The
-output includes a `currency` column identifying the reporting currency for
-monetary facts; it is `UNKNOWN` when the source Parquet files have no usable
-currency metadata and `MIXED` when different currencies appear in one period.
-Derived financials are calculated from the reported values. Apply currency
-conversion separately before comparing values reported in different
-currencies.
+New extractions retain each statement row's XBRL unit. The reader converts USD
+values unchanged and converts CAD monetary values to USD using the Federal
+Reserve's daily `DEXCAUS` series from FRED, which reports Canadian dollars per
+U.S. dollar. It divides CAD amounts by the average daily rate for
+income-statement and cash-flow periods, and by the latest available rate on or
+before the period end for balance-sheet amounts. The reader uses fiscal-period
+boundaries when available and standard quarter/year durations as a fallback.
+Shares and ratios are not converted. Derived financials are calculated after
+conversion. The output includes a `currency` column; it is `UNKNOWN` when the
+source Parquet files have no usable currency metadata. The
+`fx_rate_flow_cad_per_usd`, `fx_rate_ytd_cad_per_usd`, and
+`fx_rate_balance_sheet_cad_per_usd` columns expose the CAD-per-USD rate applied
+to each kind of value; they are blank where no CAD conversion was needed.
 Older Parquet files do not gain units automatically; specify their known
 reporting currency when exporting one company, for example:
 
@@ -58,29 +63,11 @@ reporting currency when exporting one company, for example:
 python Stocks/reader.py --cik 16875 --currency CAD
 ```
 
-To backfill per-row XBRL units on existing Parquet files, re-fetch the
-corresponding filings from EDGAR. The script previews by default and replaces
-only files that do not have a `unit` column; each replacement is staged and
-validated before it is moved into place. Re-extraction refreshes the whole
-Parquet file, not just its schema. Set `USER_IDENTITY` in `extractor.py` before
-running it:
-
-```bash
-python Stocks/backfill_currency_units.py
-python Stocks/backfill_currency_units.py --cik 16875 --apply
-python Stocks/backfill_currency_units.py --max-files 20 --apply
-python Stocks/backfill_currency_units.py --apply
-```
-
-The first command reports the scope without changing files. Start with one CIK
-or a small `--max-files` run, then apply to all files. Successful files are
-skipped on subsequent runs; failed filings are reported and logged to
-`errors.log`.
-
-`--currency` accepts `USD` or `CAD` and labels monetary facts with missing unit
-metadata; it does not convert values. It cannot be combined with `--all`,
-because legacy companies may use different currencies. Other currencies are
-also kept in reported units and identified in the `currency` column.
+`--currency` accepts `USD` or `CAD` and applies only to monetary facts with
+missing unit metadata. It cannot be combined with `--all`, because legacy
+companies may use different currencies. Currency codes other than USD and CAD
+are kept in reported units, identified in the `currency` column, and warned
+about rather than being silently treated as USD.
 
 Generate the default company's CSV, or choose another CIK:
 
