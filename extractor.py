@@ -18,7 +18,7 @@ MAX_WORKERS = 7
 GLOBAL_MAX_REQ_PER_SEC = 9  # Shared across all 4 workers (safe buffer under SEC's 10/sec limit)
 
 CIKS_FILE = "Stocks/ciks.txt"
-BASE_OUTPUT_DIR = "Stocks/files"
+BASE_OUTPUT_DIR = "Stocks/parquet-full"
 CHECKPOINT_FILE = "Stocks/completed_cik.txt"
 ERROR_LOG_FILE = "Stocks/errors.log"
 
@@ -34,7 +34,7 @@ KNOWN_META_COLS = {
     "concept", "label", "standard_concept", "level", "abstract",
     "dimension", "is_breakdown", "dimension_axis", "dimension_member",
     "dimension_member_label", "dimension_label", "balance", "weight",
-    "preferred_sign", "parent_concept", "parent_abstract_concept"
+    "preferred_sign", "parent_concept", "parent_abstract_concept", "unit",
 }
 
 # Worker-level shared synchronization primitives (populated via init_worker)
@@ -353,7 +353,7 @@ def process_filing(filing, cik, output_filename):
             stmt = getter()
             if stmt is None:
                 continue
-            df = stmt.to_dataframe()
+            df = stmt.to_dataframe(include_unit=True)
         except httpx.HTTPError:
             raise  # Propagate network/rate-limit errors so the filing is retried
         except Exception as err:
@@ -484,9 +484,11 @@ def process_cik(task):
                         break
 
             total_on_disk = count_parquet_files(cik)
+            local_struct = time.localtime()
+            formatted = time.strftime("%H:%M:%S", local_struct)
             safe_print(
                 f"Finished CIK {padded_cik}: {saved_count} new files saved, "
-                f"{skipped_count} existing skipped ({total_on_disk} total on disk)."
+                f"{skipped_count} existing skipped ({total_on_disk} total on disk). Time: {formatted}"
             )
             return cik, (len(errors) == 0), total_on_disk, errors
 

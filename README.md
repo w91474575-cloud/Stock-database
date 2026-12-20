@@ -14,7 +14,7 @@ only common-stock issuers. The extractor downloads non-amended `10-K` and
 
 ```text
 Stocks/
-├── files/
+├── parquet-full/
 │   └── <unpadded CIK>/
 │       ├── <10-digit CIK>_FY_<year>.parquet
 │       └── <10-digit CIK>_q<quarter>_<year>.parquet
@@ -22,10 +22,11 @@ Stocks/
 └── completed_cik.txt
 ```
 
-- `files/` contains the Parquet financial data. Folder names use unpadded CIKs;
+- `parquet-full/` contains the Parquet financial data. Folder names use unpadded CIKs;
   filenames and newly extracted Parquet `cik` values use 10-digit, zero-padded
   CIKs. Migrated legacy Parquet files retain their original contents and may
-  have unpadded CIK values or a historical `ticker` column.
+  have unpadded CIK values or a historical `ticker` column. The actual files are currently
+  at https://huggingface.co/datasets/w91474575-cloud/Stock-Database.
 - `ciks.txt` contains one unique, unpadded CIK per line. It is generated from
   the SEC index files.
 - `completed_cik.txt` is a checkpoint. Each line contains a CIK and the number
