@@ -7,5 +7,6 @@ financials_list.txt
 tester.py
 rename_parquet_files_to_cik
 parquet-full/
+parquet-combined/
 data.py
 files/

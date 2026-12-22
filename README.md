@@ -18,6 +18,9 @@ Stocks/
 │   └── <unpadded CIK>/
 │       ├── <10-digit CIK>_FY_<year>.parquet
 │       └── <10-digit CIK>_q<quarter>_<year>.parquet
+├── parquet-combined/
+│   └── <two-digit hex bucket>/
+│       └── <10-digit CIK>.parquet
 ├── ciks.txt
 └── completed_cik.txt
 ```
@@ -32,6 +35,30 @@ Stocks/
 - `completed_cik.txt` is a checkpoint. Each line contains a CIK and the number
   of Parquet files currently recorded for it, separated by a comma. The
   extractor uses it to skip CIKs whose files are already complete.
+- `parquet-combined/` contains one combined Parquet file per CIK that currently
+  has source files in `parquet-full/`. The 256 buckets are selected by
+  `int(CIK) % 256` and named `00` through `ff`; a CIK's file is therefore easy
+  to locate while keeping the number of files per folder small. Each row keeps
+  its original filing columns and adds `source_filename` and
+  `source_filing_period` (for example, `q3_2012` or `FY_2012`), so the source
+  quarter/year remains identifiable after combining. Existing
+  `fiscal_period`, `period_end`, and filing metadata are also retained.
+
+Build or refresh combined files from the CIK folders currently present. This
+works before `parquet-full/` is complete and can be rerun as more CIK folders
+arrive:
+
+```bash
+python Stocks/combine_parquet_files.py --dry-run
+python Stocks/combine_parquet_files.py
+python Stocks/combine_parquet_files.py --cik 1750
+```
+
+By default, outputs newer than all files and folders in a CIK's source tree
+are skipped. Use `--force` to rebuild regardless, such as after changing the
+combining logic. Use `--source-dir` or `--output-dir` to select other folders.
+The uploader in `data.py` includes both `parquet-full/` and
+`parquet-combined/` Parquet files.
 
 Financial values are stored in reported units. Parquet rows include statement,
 filing, period, concept, and value fields; available metadata can vary by filing.
