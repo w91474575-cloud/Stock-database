@@ -10,9 +10,13 @@ import traceback
 
 import httpx
 import pandas as pd
-from edgar import Company, set_identity
+from edgar import Company, set_identity, httpclient
 
 # 1. Configuration
+# Turn off disk caching on the underlying httpxthrottlecache manager
+httpclient.HTTP_MGR.cache_mode = "Disabled"
+httpclient.HTTP_MGR.close()  # Forces the client to recreate with caching disabled
+
 USER_IDENTITY = "nhtfc3478@gmail.com"  # Replace with your name and email
 MAX_WORKERS = 7
 GLOBAL_MAX_REQ_PER_SEC = 9  # Shared across all 4 workers (safe buffer under SEC's 10/sec limit)
