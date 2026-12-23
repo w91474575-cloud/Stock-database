@@ -103,8 +103,10 @@ python Stocks/extractor.py
 
 The extractor reads `ciks.txt`, requests company filings by CIK, and writes
 Parquet files under `parquet-full/<CIK>/`. It limits concurrent SEC requests and
-implements retries and cooldowns for rate limiting. If a run is interrupted,
-run it again; the checkpoint supports resuming.
+implements retries and global cooldowns for rate limiting. Cooldowns gate new
+requests and worker progress between filing boundaries; an HTTP request or
+local operation already in progress cannot be interrupted. If a run is
+interrupted, run it again; the checkpoint supports resuming.
 
 ## Maintain the database
 

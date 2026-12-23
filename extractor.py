@@ -131,9 +131,22 @@ def _trigger_global_block(retry_after_header=None, attempt=0, reason="HTTP 429")
     if should_announce:
         resume_wall_time = (datetime.now() + timedelta(seconds=cooldown)).strftime("%H:%M:%S")
         safe_print(
-            f"\n[SEC BLOCK PAUSE] {reason} detected. Pausing ALL workers for "
+            f"\n[SEC BLOCK PAUSE] {reason} detected. Pausing ALL workers at work boundaries for "
             f"{cooldown:.1f}s (resuming at {resume_wall_time})..."
         )
+
+
+def _wait_for_global_block():
+    """Wait for an active SEC cooldown without consuming an HTTP rate slot."""
+    if _RATE_LOCK is None or _BLOCKED_UNTIL is None:
+        return
+
+    while True:
+        with _RATE_LOCK:
+            wait_time = max(0.0, _BLOCKED_UNTIL.value - time.monotonic())
+        if wait_time <= 0:
+            return
+        time.sleep(wait_time)
 
 
 def _wait_for_rate_slot():
@@ -415,6 +428,7 @@ def process_filing(filing, cik, output_filename):
         else:
             final_df[col] = final_df[col].astype("string")
 
+    _wait_for_global_block()
     tmp_filename = output_filename + ".tmp"
     final_df.to_parquet(tmp_filename, index=False)
     os.replace(tmp_filename, output_filename)
@@ -425,16 +439,15 @@ def process_filing(filing, cik, output_filename):
 def process_cik(task):
     idx, total, cik = task
     padded_cik = cik.zfill(10)
+    _wait_for_global_block()
     safe_print(f"\n[{idx}/{total}] Processing CIK {padded_cik}...")
 
     for cik_attempt in range(MAX_CIK_RETRIES):
         errors = []
         saved_count = 0
         skipped_count = 0
-
         try:
-            # Wait out any active global block before starting
-            _wait_for_rate_slot()
+            _wait_for_global_block()
 
             company = Company(padded_cik)
             if not company or not getattr(company, "cik", None):
@@ -460,6 +473,7 @@ def process_cik(task):
             )
 
             for filing in reversed(list(filings)):
+                _wait_for_global_block()
                 output_filename = get_standardized_filename(filing, cik_dir, cik, fye_month)
 
                 if os.path.exists(output_filename):
@@ -490,6 +504,7 @@ def process_cik(task):
             total_on_disk = count_parquet_files(cik)
             local_struct = time.localtime()
             formatted = time.strftime("%H:%M:%S", local_struct)
+            _wait_for_global_block()
             safe_print(
                 f"Finished CIK {padded_cik}: {saved_count} new files saved, "
                 f"{skipped_count} existing skipped ({total_on_disk} total on disk). Time: {formatted}"
