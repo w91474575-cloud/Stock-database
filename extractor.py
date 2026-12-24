@@ -19,7 +19,7 @@ httpclient.HTTP_MGR.close()  # Forces the client to recreate with caching disabl
 
 USER_IDENTITY = "nhtfc3478@gmail.com"  # Replace with your name and email
 MAX_WORKERS = 7
-GLOBAL_MAX_REQ_PER_SEC = 9  # Shared across all 4 workers (safe buffer under SEC's 10/sec limit)
+GLOBAL_MAX_REQ_PER_SEC = 8  # Shared across all 4 workers (safe buffer under SEC's 10/sec limit)
 
 CIKS_FILE = "Stocks/ciks.txt"
 BASE_OUTPUT_DIR = "Stocks/parquet-full"
