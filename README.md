@@ -61,6 +61,25 @@ By default, outputs newer than all files and folders in a CIK's source tree
 are skipped. Use `--force` to rebuild regardless, such as after changing the
 combining logic. Use `--source-dir` or `--output-dir` to select other folders.
 
+Split combined files back into filing-period files and compare each result with
+the existing `parquet-full/`. Reconstructed files go to
+`parquet-reconstructed/`; this script never writes to `parquet-full/`.
+
+```bash
+python Stocks/split_combined_parquet.py --dry-run
+python Stocks/split_combined_parquet.py
+python Stocks/split_combined_parquet.py --cik 8192
+```
+
+The comparison checks exact column order, dtypes, row order, and values. A
+nonzero exit status and mismatch summary indicate that at least one original
+file was missing or did not match. To reconstruct without a local original
+tree, pass `--no-compare`; to compare against another tree, use
+`--compare-dir <path>`. Use `--output-dir` to choose another reconstruction
+location. The output directory must not overlap the combined input or
+comparison tree, and it may never overlap `parquet-full/`, even when using
+`--no-compare`.
+
 List all distinct units used in the combined Parquet data:
 
 ```bash

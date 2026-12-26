@@ -8,5 +8,6 @@ tester.py
 rename_parquet_files_to_cik
 parquet-full/
 parquet-combined/
+parquet-reconstructed/
 data.py
 files/
