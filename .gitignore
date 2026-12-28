@@ -4,6 +4,7 @@ cik-list/
 readable/
 *.log
 financials_list.txt
+required_financial_inputs.txt
 tester.py
 rename_parquet_files_to_cik
 parquet-full/
