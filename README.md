@@ -25,7 +25,6 @@ Stocks/
 ├── parquet-financial-inputs-pivoted/
 ├── parquet-financial-inputs-usd/
 ├── macroeconomics/
-│   ├── exchange-rates.csv
 │   └── exchange-rates-usd.parquet
 ├── ciks.txt
 ├── completed_cik.txt
@@ -56,9 +55,8 @@ Stocks/
 - `parquet-financial-inputs-usd/` stores a copy of the pivoted files with
   supported currency-denominated facts converted to U.S. dollars. The source
   pivoted files are not changed.
-- `macroeconomics/exchange-rates.csv` is the source exchange-rate data, and
-  `macroeconomics/exchange-rates-usd.parquet` is its compact, normalized form
-  used by the currency converter.
+- `macroeconomics/exchange-rates-usd.parquet` is a compact, normalized form
+  list of exchange rates at different dates used by the currency converter.
 
 Build or refresh combined files from the CIK folders currently present. This
 works before `parquet-full/` is complete and can be rerun as more CIK folders
