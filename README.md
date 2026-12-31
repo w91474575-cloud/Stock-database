@@ -91,6 +91,28 @@ deduplicated values from the `unit` column to `Stocks/units.txt`. It reads only
 that column in batches; files without a `unit` column are skipped. Use
 `--input-dir` to scan another Parquet tree.
 
+Extract the statement facts that match the raw inputs in
+`required_financial_inputs.txt`:
+
+```bash
+python Stocks/extract_financial_inputs.py --cik 1750
+python Stocks/extract_financial_inputs.py
+```
+
+The script reads each CIK file in `parquet-combined/` in batches and writes one
+pivoted Parquet file per CIK under `parquet-financial-inputs-pivoted/`. Each
+output row is a matched input; each period column is a `source_filing_period`
+such as `q1_2011` or `FY_2025`. A populated cell is a list of fact structs, preserving
+each fact's own unit, value, concept, label, period end, and available filing
+and dimension context. Multiple facts for the same input and period are kept;
+the script does not select or aggregate them. Use `--input-dir` and
+`--output-dir` to select other trees. The output must not overlap the combined
+input tree.
+
+Matching uses concept names, standard concepts, and labels as a broad first
+pass, not as a validated taxonomy mapping. A match does not establish semantic
+equivalence, and an unmatched row is not proof that the filing lacks the input.
+
 ## Generate the CIK list
 
 Place SEC quarterly master index files named `master.idx` for each wanted quarter in `cik-list/`,

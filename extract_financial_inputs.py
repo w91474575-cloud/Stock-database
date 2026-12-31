@@ -1,9 +1,9 @@
 import argparse
-import csv
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 STOCKS_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT_DIR = STOCKS_DIR / "parquet-combined"
-DEFAULT_OUTPUT_DIR = STOCKS_DIR / "parquet-financial-inputs"
+DEFAULT_OUTPUT_DIR = STOCKS_DIR / "parquet-financial-inputs-pivoted"
 BATCH_SIZE = 65_536
 TEXT_COLUMNS = (
     "concept",
@@ -19,6 +19,7 @@ TEXT_COLUMNS = (
     "label",
 )
 REQUIRED_COLUMNS = {"concept", "label", "unit"}
+PERIOD_COLUMN = "source_filing_period"
 
 
 def normalize_text(value: object, *, concept: bool = False) -> str:
@@ -159,162 +160,128 @@ def _paths_overlap(first: Path, second: Path) -> bool:
     return first == second or first in second.parents or second in first.parents
 
 
-def _input_matches(
-    batch: pa.RecordBatch,
-) -> tuple[list[list[str]], dict[str, list[object]]]:
-    needed_columns = {*TEXT_COLUMNS, "unit", "statement"}
-    columns = {
-        name: batch.column(batch.schema.get_field_index(name)).to_pylist()
-        for name in needed_columns
-        if name in batch.schema.names
-    }
-    matches: list[list[str]] = []
-    for row_index in range(batch.num_rows):
-        row = {name: values[row_index] for name, values in columns.items()}
-        matches.append(matches_for_row(row))
-    return matches, columns
+def source_files(input_dir: Path, cik_filter: str | None) -> list[Path]:
+    sources = sorted(input_dir.rglob("*.parquet"))
+    if cik_filter is not None:
+        sources = [
+            path
+            for path in sources
+            if path.stem.isdigit() and normalize_cik(path.stem) == cik_filter
+        ]
+    return sources
 
 
-def extract_file(
+def _read_matched_facts(
     source: Path,
-    output_dir: Path,
-    summary_counts: Counter[str],
-    summary_ciks: dict[str, set[str]],
-    summary_concepts: dict[str, set[str]],
-    summary_units: dict[str, set[str]],
-    unmatched: Counter[tuple[str, str, str, str]],
-    batch_size: int = BATCH_SIZE,
-) -> tuple[int, int]:
-    cik = cik_from_path(source)
+) -> tuple[dict[str, dict[str, list[dict[str, Any]]]], pa.StructType, int]:
     parquet_file = pq.ParquetFile(source)
-    missing_columns = REQUIRED_COLUMNS - set(parquet_file.schema_arrow.names)
+    missing_columns = (REQUIRED_COLUMNS | {PERIOD_COLUMN}) - set(
+        parquet_file.schema_arrow.names
+    )
     if missing_columns:
         raise ValueError(f"{source} is missing required columns: {sorted(missing_columns)}")
 
+    fact_fields = [
+        field for field in parquet_file.schema_arrow
+        if field.name not in {"matched_inputs", "match_count", PERIOD_COLUMN}
+    ]
+    fact_schema = pa.struct(fact_fields)
+    values: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    matched_fact_rows = 0
+
+    for batch in parquet_file.iter_batches(batch_size=BATCH_SIZE):
+        names = batch.schema.names
+        text_arrays = {
+            name: batch.column(names.index(name)).to_pylist()
+            for name in TEXT_COLUMNS
+        }
+        periods = batch.column(names.index(PERIOD_COLUMN)).to_pylist()
+        fact_columns = {
+            field.name: batch.column(names.index(field.name)).to_pylist()
+            for field in fact_fields
+        }
+        for row_index in range(batch.num_rows):
+            input_names = matches_for_row(
+                {name: column[row_index] for name, column in text_arrays.items()}
+            )
+            if not input_names:
+                continue
+            period_value = periods[row_index]
+            if period_value is None or not str(period_value).strip():
+                raise ValueError(
+                    f"Missing {PERIOD_COLUMN} in {source}, batch row {row_index}"
+                )
+            period = str(period_value)
+            fact = {
+                field.name: fact_columns[field.name][row_index]
+                for field in fact_fields
+            }
+            for input_name in input_names:
+                values[input_name][period].append(fact)
+            matched_fact_rows += 1
+
+    return values, fact_schema, matched_fact_rows
+
+
+def _period_sort_key(period: str) -> tuple[int, int, str]:
+    match = re.fullmatch(r"(?:q([1-4])_|FY_)(\d{4})", period, re.IGNORECASE)
+    if match is None:
+        return (9999, 9, period.casefold())
+    quarter_text, year_text = match.groups()
+    return int(year_text), int(quarter_text) if quarter_text else 5, period
+
+
+def _write_pivoted_parquet(
+    cik: str,
+    output_dir: Path,
+    values: dict[str, dict[str, list[dict[str, Any]]]],
+    fact_schema: pa.StructType,
+) -> Path | None:
+    if not values:
+        return None
+
+    periods = sorted(
+        {period for by_period in values.values() for period in by_period},
+        key=_period_sort_key,
+    )
+    input_names = sorted(values, key=str.casefold)
+    columns: dict[str, pa.Array] = {
+        "input": pa.array(input_names, type=pa.string())
+    }
+    list_type = pa.list_(fact_schema)
+    for period in periods:
+        columns[period] = pa.array(
+            [values[name].get(period) for name in input_names],
+            type=list_type,
+        )
+
+    table = pa.table(columns)
     destination = output_dir / f"{int(cik) % 256:02x}" / f"{cik.zfill(10)}.parquet"
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_output = destination.with_name(f".{destination.name}.tmp")
-    writer: pq.ParquetWriter | None = None
-    matched_rows = 0
-    unmatched_rows = 0
-
     try:
-        for batch in parquet_file.iter_batches(batch_size=batch_size):
-            row_matches, columns = _input_matches(batch)
-            selected_indices = [index for index, names in enumerate(row_matches) if names]
-            matched_rows += len(selected_indices)
-            unmatched_rows += batch.num_rows - len(selected_indices)
-
-            for index, names in enumerate(row_matches):
-                row = {
-                    name: columns[name][index]
-                    for name in TEXT_COLUMNS
-                    if name in columns
-                }
-                if not names:
-                    concept = str(row.get("concept") or "")
-                    label = str(row.get("label") or "")
-                    statement_values = columns.get("statement")
-                    statement = (
-                        str(statement_values[index] or "")
-                        if statement_values is not None
-                        else ""
-                    )
-                    unit = str(columns["unit"][index] or "")
-                    unmatched[(concept, label, statement, unit)] += 1
-                    continue
-                concept = str(row.get("concept") or "")
-                unit = str(columns["unit"][index] or "")
-                for name in names:
-                    summary_counts[name] += 1
-                    summary_ciks[name].add(cik)
-                    if concept:
-                        summary_concepts[name].add(concept)
-                    if unit:
-                        summary_units[name].add(unit)
-
-            if writer is None:
-                output_schema = parquet_file.schema_arrow.append(
-                    pa.field("matched_inputs", pa.list_(pa.string()))
-                ).append(pa.field("match_count", pa.int16()))
-                writer = pq.ParquetWriter(
-                    temporary_output,
-                    output_schema,
-                    compression="zstd",
-                )
-            if selected_indices:
-                selected = batch.take(pa.array(selected_indices, type=pa.int64()))
-                table = pa.Table.from_batches([selected])
-                table = table.append_column(
-                    "matched_inputs",
-                    pa.array(
-                        [row_matches[index] for index in selected_indices],
-                        type=pa.list_(pa.string()),
-                    ),
-                )
-                table = table.append_column(
-                    "match_count",
-                    pa.array(
-                        [len(row_matches[index]) for index in selected_indices],
-                        type=pa.int16(),
-                    ),
-                )
-                writer.write_table(table)
-
-        if writer is not None:
-            writer.close()
-            writer = None
-            temporary_output.replace(destination)
-        else:
-            temporary_output.unlink(missing_ok=True)
+        pq.write_table(table, temporary_output, compression="zstd")
+        temporary_output.replace(destination)
     finally:
-        if writer is not None:
-            writer.close()
         temporary_output.unlink(missing_ok=True)
+    return destination
 
-    return matched_rows, unmatched_rows
 
-
-def write_reports(
-    output_dir: Path,
-    summary_counts: Counter[str],
-    summary_ciks: dict[str, set[str]],
-    summary_concepts: dict[str, set[str]],
-    summary_units: dict[str, set[str]],
-    unmatched: Counter[tuple[str, str, str, str]],
-) -> None:
-    summary_path = output_dir / "input_summary.csv"
-    temporary_summary = summary_path.with_name(f".{summary_path.name}.tmp")
-    with temporary_summary.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(("input_name", "matched_fact_rows", "unique_ciks", "unique_concepts", "units"))
-        for spec in INPUT_SPECS:
-            writer.writerow(
-                (
-                    spec.name,
-                    summary_counts[spec.name],
-                    len(summary_ciks[spec.name]),
-                    len(summary_concepts[spec.name]),
-                    "|".join(sorted(summary_units[spec.name])),
-                )
-            )
-    temporary_summary.replace(summary_path)
-
-    unmatched_path = output_dir / "unmatched_concepts.csv"
-    temporary_unmatched = unmatched_path.with_name(f".{unmatched_path.name}.tmp")
-    with temporary_unmatched.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(("concept", "label", "statement", "unit", "fact_rows"))
-        for (concept, label, statement, unit), count in sorted(unmatched.items()):
-            writer.writerow((concept, label, statement, unit, count))
-    temporary_unmatched.replace(unmatched_path)
+def extract_file(source: Path, output_dir: Path) -> tuple[int, int, Path | None]:
+    cik = cik_from_path(source)
+    values, fact_schema, matched_rows = _read_matched_facts(source)
+    destination = _write_pivoted_parquet(cik, output_dir, values, fact_schema)
+    input_count = len(values)
+    return matched_rows, input_count, destination
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Extract statement facts in parquet-combined that match raw inputs "
-            "listed in required_financial_inputs.txt."
+            "Extract and pivot matching statement facts directly from "
+            "parquet-combined into one Parquet file per CIK."
         )
     )
     parser.add_argument(
@@ -343,42 +310,25 @@ def main() -> None:
     except ValueError as err:
         parser.error(str(err))
 
-    sources = sorted(input_dir.rglob("*.parquet"))
-    if normalized_filter is not None:
-        sources = [path for path in sources if path.stem.lstrip("0") == normalized_filter]
+    sources = source_files(input_dir, normalized_filter)
     if not sources:
         parser.error("No matching Parquet files found")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    counts: Counter[str] = Counter()
-    ciks: dict[str, set[str]] = defaultdict(set)
-    concepts: dict[str, set[str]] = defaultdict(set)
-    units: dict[str, set[str]] = defaultdict(set)
-    unmatched: Counter[tuple[str, str, str, str]] = Counter()
-    total_matched = 0
-    total_unmatched = 0
-
+    total_matched = total_inputs = 0
     for index, source in enumerate(sources, start=1):
-        matched, not_matched = extract_file(
-            source,
-            output_dir,
-            counts,
-            ciks,
-            concepts,
-            units,
-            unmatched,
-        )
+        matched, input_count, destination = extract_file(source, output_dir)
         total_matched += matched
-        total_unmatched += not_matched
+        total_inputs += input_count
         print(
             f"[{index}/{len(sources)}] {source.name}: "
-            f"{matched} matched, {not_matched} unmatched"
+            f"{matched} matched facts across {input_count} inputs "
+            f"-> {destination if destination else 'no matched facts'}"
         )
 
-    write_reports(output_dir, counts, ciks, concepts, units, unmatched)
     print(
-        f"Finished: {len(sources)} CIK file(s), {total_matched} matched fact rows, "
-        f"{total_unmatched} unmatched fact rows. Output: {output_dir}"
+        f"Finished: {len(sources)} CIK file(s), {total_matched} matched source "
+        f"fact rows across {total_inputs} input categories. Output: {output_dir}"
     )
 
 
