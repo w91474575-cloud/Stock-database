@@ -15,3 +15,4 @@ files/
 macroeconomics/exchange-rates.csv
 macroeconomics/inflation.csv
 macroeconomics/treasury-rates.csv
+parquet-financial-inputs-pivoted/
