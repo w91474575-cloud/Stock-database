@@ -12,3 +12,6 @@ parquet-combined/
 parquet-reconstructed/
 data.py
 files/
+macroeconomics/exchange-rates.csv
+macroeconomics/inflation.csv
+macroeconomics/treasury-rates.csv
