@@ -6,6 +6,10 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.csv as arrow_csv
+import pyarrow.parquet as pq
+
 
 STOCKS_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT_FILE = STOCKS_DIR / "exchange-rates.csv"
@@ -37,7 +41,7 @@ def _code(value: str | None) -> str:
     return (value or "").split(":", 1)[0].strip().upper()
 
 
-def _read_reference_areas(input_file: Path) -> dict[str, set[str]]:
+def _read_reference_areas(input_file: Path) -> dict[str, str]:
     reference_areas: dict[str, set[str]] = {}
     with input_file.open("r", encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
@@ -120,6 +124,32 @@ def _period_end_date(frequency: str, period: str, line_number: int) -> date:
     raise ValueError(
         f"Unsupported frequency {frequency!r} near CSV line {line_number}."
     )
+
+
+def write_parquet(csv_file: Path, parquet_file: Path) -> int:
+    if csv_file.resolve() == parquet_file.resolve():
+        raise ValueError("CSV and Parquet output files must be different.")
+    if not csv_file.is_file():
+        raise FileNotFoundError(f"CSV output file not found: {csv_file}")
+
+    parquet_file.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = parquet_file.with_name(f".{parquet_file.name}.tmp")
+    try:
+        table = arrow_csv.read_csv(
+            csv_file,
+            convert_options=arrow_csv.ConvertOptions(
+                column_types={
+                    "currency": pa.string(),
+                    "date": pa.date32(),
+                    "usd_multiplier": pa.float64(),
+                }
+            ),
+        )
+        pq.write_table(table, temporary_file, compression="zstd")
+        temporary_file.replace(parquet_file)
+    finally:
+        temporary_file.unlink(missing_ok=True)
+    return table.num_rows
 
 
 def simplify_exchange_rates(
@@ -268,17 +298,29 @@ def main() -> None:
         default=DEFAULT_OUTPUT_FILE,
         help=f"Compact CSV to write (default: {DEFAULT_OUTPUT_FILE})",
     )
+    parser.add_argument(
+        "--parquet-file",
+        type=Path,
+        help="Parquet output file (default: the CSV output path with .parquet suffix)",
+    )
     args = parser.parse_args()
 
     rows_written, duplicates_removed, rows_skipped, available_currencies = simplify_exchange_rates(
         args.input_file,
         args.output_file,
     )
+    parquet_file = args.parquet_file or args.output_file.with_suffix(".parquet")
+    parquet_rows_written = write_parquet(args.output_file, parquet_file)
+    if parquet_rows_written != rows_written:
+        raise ValueError(
+            f"CSV has {rows_written} rows but Parquet has {parquet_rows_written}."
+        )
     print(
         f"Wrote {rows_written} unique currency/date rates to {args.output_file}; "
         f"discarded {duplicates_removed} non-canonical or duplicate rows and "
         f"skipped {rows_skipped} rows with missing fields or non-finite rates."
     )
+    print(f"Wrote {parquet_rows_written} rows to {parquet_file}.")
     if DEFAULT_UNITS_FILE.is_file():
         unit_currencies = {
             unit.strip().upper()
