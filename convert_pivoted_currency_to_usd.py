@@ -1,4 +1,5 @@
 import argparse
+import logging
 import math
 import re
 from bisect import bisect_left
@@ -14,6 +15,7 @@ DEFAULT_INPUT_DIR = STOCKS_DIR / "parquet-financial-inputs-pivoted"
 DEFAULT_OUTPUT_DIR = STOCKS_DIR / "parquet-financial-inputs-usd"
 DEFAULT_RATES_FILE = STOCKS_DIR / "macroeconomics" / "exchange-rates-usd.parquet"
 DEFAULT_UNITS_FILE = STOCKS_DIR / "units.txt"
+DEFAULT_LOG_FILE = STOCKS_DIR / "currency_conversion_errors.log"
 CURRENCY_UNIT_PATTERN = re.compile(r"^([a-z]{3})(PerShare)?$", re.IGNORECASE)
 
 RateSeries = dict[str, tuple[list[date], list[float]]]
@@ -155,7 +157,8 @@ def convert_file(
     destination: Path,
     rates: RateSeries,
     currency_units: set[str],
-) -> tuple[int, int]:
+    logger: logging.Logger,
+) -> tuple[int, int, int]:
     parquet_file = pq.ParquetFile(source)
     schema = parquet_file.schema_arrow
     _validate_fact_schema(schema, source)
@@ -164,6 +167,7 @@ def convert_file(
     temporary_output = destination.with_name(f".{destination.name}.tmp")
     converted_facts = 0
     currency_facts = 0
+    skipped_facts = 0
     try:
         with pq.ParquetWriter(
             temporary_output,
@@ -199,29 +203,38 @@ def convert_file(
                                 f"fact={fact_index}"
                             )
                             value = fact.get("value")
+                            converted_value = None
                             if value is not None:
-                                multiplier = _rate_before_filing(
-                                    currency,
-                                    fact.get("filing_date"),
-                                    rates,
-                                    context,
-                                )
-                                if isinstance(value, bool) or not isinstance(
-                                    value, (int, float)
-                                ):
-                                    raise ValueError(
-                                        f"Expected numeric value for currency fact "
-                                        f"in {context}, found {type(value).__name__}."
+                                try:
+                                    multiplier = _rate_before_filing(
+                                        currency,
+                                        fact.get("filing_date"),
+                                        rates,
+                                        context,
                                     )
-                                converted_value = float(value) * multiplier
-                                if not math.isfinite(converted_value):
-                                    raise ValueError(
-                                        f"Conversion produced a non-finite value "
-                                        f"in {context}."
+                                    if isinstance(value, bool) or not isinstance(
+                                        value, (int, float)
+                                    ):
+                                        raise ValueError(
+                                            f"Expected numeric value, found "
+                                            f"{type(value).__name__}."
+                                        )
+                                    converted_value = float(value) * multiplier
+                                    if not math.isfinite(converted_value):
+                                        raise ValueError(
+                                            "Conversion produced a non-finite value."
+                                        )
+                                except (TypeError, ValueError, OverflowError) as error:
+                                    logger.error(
+                                        "Skipping currency fact (%s): %s",
+                                        context,
+                                        error,
                                     )
+                                    skipped_facts += 1
+                                    continue
+
                                 fact["value"] = converted_value
                                 converted_facts += 1
-
                             fact["unit"] = f"usd{suffix}"
                             currency_facts += 1
 
@@ -230,7 +243,7 @@ def convert_file(
         temporary_output.replace(destination)
     finally:
         temporary_output.unlink(missing_ok=True)
-    return converted_facts, currency_facts
+    return converted_facts, currency_facts, skipped_facts
 
 
 def main() -> None:
@@ -264,6 +277,12 @@ def main() -> None:
         default=DEFAULT_UNITS_FILE,
         help=f"Currency units list (default: {DEFAULT_UNITS_FILE})",
     )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=DEFAULT_LOG_FILE,
+        help=f"Error log (default: {DEFAULT_LOG_FILE})",
+    )
     parser.add_argument("--cik", help="Convert only this CIK file.")
     args = parser.parse_args()
 
@@ -289,8 +308,26 @@ def main() -> None:
     if not sources:
         parser.error("No matching Parquet files found.")
 
-    rates = _read_exchange_rates(args.rates_file.resolve())
-    currency_units = _read_currency_units(args.units_file.resolve())
+    log_file = args.log_file.resolve()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("currency_conversion")
+    logger.setLevel(logging.ERROR)
+    logger.handlers.clear()
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    )
+    logger.addHandler(handler)
+
+    try:
+        rates = _read_exchange_rates(args.rates_file.resolve())
+        currency_units = _read_currency_units(args.units_file.resolve())
+    except Exception:
+        logger.exception("Unable to initialize currency conversion.")
+        handler.close()
+        logger.removeHandler(handler)
+        parser.exit(1, f"Unable to initialize conversion; see {log_file}\n")
+
     missing_rate_currencies = sorted(currency_units - rates.keys())
     if missing_rate_currencies:
         print(
@@ -301,28 +338,46 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     total_converted = 0
     total_currency_facts = 0
+    total_skipped_facts = 0
+    failed_files = 0
     for index, source in enumerate(sources, start=1):
         relative_path = source.relative_to(input_dir)
         destination = output_dir / relative_path
-        converted, currency_facts = convert_file(
-            source,
-            destination,
-            rates,
-            currency_units,
-        )
+        try:
+            converted, currency_facts, skipped_facts = convert_file(
+                source,
+                destination,
+                rates,
+                currency_units,
+                logger,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to convert file %s; continuing with the next file.",
+                source,
+            )
+            failed_files += 1
+            print(f"[{index}/{len(sources)}] {relative_path}: failed; see {log_file}")
+            continue
+
         total_converted += converted
         total_currency_facts += currency_facts
+        total_skipped_facts += skipped_facts
         print(
             f"[{index}/{len(sources)}] {relative_path}: "
             f"converted {converted} values across {currency_facts} "
-            "currency facts"
+            f"currency facts; skipped {skipped_facts} conversion(s)"
         )
 
     print(
         f"Finished: {len(sources)} Parquet file(s); converted "
         f"{total_converted} values across {total_currency_facts} currency facts. "
-        f"Output: {output_dir}"
+        f"skipped {total_skipped_facts} fact conversion(s); "
+        f"{failed_files} file(s) failed. Output: {output_dir}. "
+        f"Errors: {log_file}"
     )
+    handler.close()
+    logger.removeHandler(handler)
 
 
 if __name__ == "__main__":
