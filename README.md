@@ -15,6 +15,10 @@ only common-stock issuers and contains delisted companies. The extractor downloa
 
 ```text
 Stocks/
+├── macroeconomics/
+│   └── exchange-rates-usd.parquet
+│   └── inflation.parquet
+│   └── treasury-rates.parquet
 ├── parquet-full/
 │   └── <unpadded CIK>/
 │       ├── <10-digit CIK>_FY_<year>.parquet
@@ -27,6 +31,7 @@ Stocks/
 └── units.txt
 ```
 
+- `macroeconomics/` contains useful economy data for parsing financial data. It is on huggingface.
 - `parquet-combined/` contains one combined Parquet file per CIK that currently
   has source files in `parquet-full/`. The 256 buckets are selected by
   `int(CIK) % 256` and named `00` through `ff`; a CIK's file is therefore easy
