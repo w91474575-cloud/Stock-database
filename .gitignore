@@ -1,7 +1,6 @@
 .DS_Store
 __pycache__/
 cik-list/
-readable/
 *.log
 financials_list.txt
 required_financial_inputs.txt
@@ -11,6 +10,4 @@ parquet-full/
 parquet-combined/
 parquet-reconstructed/
 data.py
-files/
 macroeconomics/
-parquet-financial-inputs-pivoted/
